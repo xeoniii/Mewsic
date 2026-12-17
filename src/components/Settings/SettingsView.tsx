@@ -145,7 +145,7 @@ export function SettingsView() {
   const [reloadingApp, setReloadingApp] = useState(false);
   const [showFlashbangWarning, setShowFlashbangWarning] = useState(false);
   const [showRestartModal, setShowRestartModal] = useState(false);
-  const [appVersion, setAppVersion] = useState<string>("1.3.0");
+  const [appVersion, setAppVersion] = useState<string>("1.3.1");
   const [localGuiScale, setLocalGuiScale] = useState(guiScale);
 
   const containerRef = useRef<HTMLDivElement>(null);

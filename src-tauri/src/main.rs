@@ -20,6 +20,7 @@
 
 use base64::{engine::general_purpose, Engine as _};
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use log;
 use image::io::Reader as ImageReader;
 use lofty::{
     Accessor, AudioFile, ItemKey, MimeType, Picture, PictureType, Tag, TagType, TaggedFileExt,
@@ -280,6 +281,8 @@ pub struct AppState {
     pub active_downloads: Mutex<std::collections::HashMap<String, ActiveDownloadHandle>>,
     pub is_updating_dependencies: AtomicBool,
     pub dependency_update_status: Mutex<String>,
+    pub http_client: Mutex<Option<reqwest::Client>>,
+    pub download_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -471,6 +474,30 @@ fn stem_from_path(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Unknown".to_string())
+}
+
+fn get_shared_http_client(app_handle: &tauri::AppHandle) -> reqwest::Client {
+    if let Some(state) = app_handle.try_state::<AppState>() {
+        if let Ok(mut client_opt) = state.http_client.lock() {
+            if let Some(client) = client_opt.as_ref() {
+                return client.clone();
+            }
+            let client = reqwest::Client::builder()
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .pool_max_idle_per_host(10)
+                .timeout(std::time::Duration::from_secs(30))
+                .http2_prior_knowledge()
+                .build()
+                .unwrap_or_default();
+            *client_opt = Some(client.clone());
+            return client;
+        }
+    }
+    // Fallback
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
 }
 
 fn get_mewsic_data_dir() -> PathBuf {
@@ -2145,9 +2172,151 @@ struct DownloadLog {
     message: String,
 }
 
+/// Throttled progress emitter - prevents IPC flooding by emitting at most once per 100ms
+struct ThrottledEmitter {
+    app_handle: tauri::AppHandle,
+    download_id: String,
+    last_emit: std::sync::Mutex<std::time::Instant>,
+}
+
+impl ThrottledEmitter {
+    fn new(app_handle: tauri::AppHandle, download_id: String) -> Self {
+        Self {
+            app_handle,
+            download_id,
+            last_emit: std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_millis(200)),
+        }
+    }
+
+    fn emit(&self, progress: f64) {
+        let mut last = self.last_emit.lock().unwrap();
+        if last.elapsed() >= std::time::Duration::from_millis(100) {
+            let _ = self.app_handle.emit("download-progress", DownloadProgress {
+                id: self.download_id.clone(),
+                progress,
+            });
+            *last = std::time::Instant::now();
+        }
+    }
+}
+
 fn handle_downloaded_lyrics(lyrics_text: &str, tag: &mut Tag) {
     let clean = clean_lrc_tags(lyrics_text);
     tag.insert_text(ItemKey::Lyrics, clean);
+}
+
+async fn containerize_stream(input_path: &Path, output_path: &Path, ffmpeg_path: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::io::{BufRead, BufReader};
+
+    if !ffmpeg_path.exists() {
+        return Err("FFmpeg not found for container remux".to_string());
+    }
+
+    let input_path = input_path.to_path_buf();
+    let output_path = output_path.to_path_buf();
+    let ffmpeg_path = ffmpeg_path.to_path_buf();
+
+    // Run FFmpeg in blocking thread to not block tokio runtime
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(&ffmpeg_path);
+        cmd.arg("-y") // Overwrite output without asking
+            .arg("-i")
+            .arg(&input_path)
+            .arg("-c:a")
+            .arg("copy") // Lossless audio copy to preserve quality
+            .arg("-vn") // Don't copy video streams
+            .arg("-movflags")
+            .arg("+faststart") // Optimize for streaming
+            .arg(&output_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+
+        let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn FFmpeg: {}", e))?;
+
+        // Drain stderr to detect errors early
+        let mut error_lines = Vec::new();
+        if let Some(stderr) = child.stderr.take() {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().flatten() {
+                if line.to_lowercase().contains("error") {
+                    error_lines.push(line);
+                }
+            }
+        }
+
+        let exit_status = child.wait()
+            .map_err(|e| format!("Failed to wait for FFmpeg: {}", e))?;
+
+        if !exit_status.success() {
+            if !error_lines.is_empty() {
+                let err = format!("FFmpeg remux failed: {}", error_lines.join("; "));
+                eprintln!("[DOWNLOAD ERROR] {}", err);
+                return Err(err);
+            }
+            let err = format!("FFmpeg exited with status: {:?}", exit_status.code());
+            eprintln!("[DOWNLOAD ERROR] {}", err);
+            return Err(err);
+        }
+
+        // Verify output exists and has reasonable size
+        if !output_path.exists() || output_path.metadata().map(|m| m.len()).unwrap_or(0) < 1024 {
+            return Err("FFmpeg produced invalid output file".to_string());
+        }
+
+        Ok(())
+    }).await
+        .map_err(|e| format!("FFmpeg task join error: {}", e))?
+}
+
+async fn validate_and_test_tag_writability(file_path: &Path) -> bool {
+    // First, verify the file is readable - this validates container integrity
+    if !file_path.exists() {
+        return false;
+    }
+
+    let Ok(file) = lofty::read_from_path(file_path) else {
+        log::debug!("Container validation failed: file not readable by lofty");
+        return false;
+    };
+
+    // Check if file has a valid tag type that supports metadata
+    // In lofty 0.18, TagType::Mp4Ilst is used for MP4/M4A files
+    let tag_type = file.primary_tag_type();
+    let is_taggable = matches!(
+        tag_type,
+        lofty::TagType::Mp4Ilst
+            | lofty::TagType::Id3v2
+            | lofty::TagType::VorbisComments
+            | lofty::TagType::Ape
+            | lofty::TagType::RiffInfo
+    );
+
+    if !is_taggable {
+        log::debug!("Container tag type {:?} may not support metadata editing", tag_type);
+        return false;
+    }
+
+    // For MP4, verify the file has an 'ilst' box inside 'moov' by trying to read tags
+    if tag_type == lofty::TagType::Mp4Ilst {
+        if file.primary_tag().is_some() {
+            // Successfully read tags means ilst box exists and is readable
+            log::debug!("MP4 container validation passed: ilst box present and readable");
+            true
+        } else {
+            log::debug!("MP4 container has no primary tag - may lack ilst atom");
+            false
+        }
+    } else {
+        // For ID3, Vorbis, APE, WAV - if we can read, we can write
+        true
+    }
 }
 
 fn decrypt_jiosaavn_url(encrypted_b64: &str) -> Result<String, String> {
@@ -2202,18 +2371,51 @@ async fn resolve_jiosaavn_stream(
     song_id: Option<&str>,
     title: &str,
     artist: &str,
-    url: Option<&str>,
+    _url: Option<&str>,
 ) -> Result<JioSaavnResolved, String> {
     let mut target_id = song_id.unwrap_or("").trim().to_string();
 
-    if target_id.is_empty() {
-        if let Some(u) = url {
-            if let Some(pos) = u.find("pids=") {
-                let pid = &u[pos + 5..];
-                let end = pid.find('&').unwrap_or(pid.len());
-                target_id = pid[..end].to_string();
+    // Helper for retry with exponential backoff
+    async fn fetch_with_retry<T>(
+        client: &reqwest::Client,
+        url: &str,
+        mut parser: impl FnMut(serde_json::Value) -> Result<T, String>,
+        max_retries: u32,
+    ) -> Result<T, String> {
+        let mut last_err = String::new();
+        for attempt in 0..=max_retries {
+            let resp = client
+                .get(url)
+                .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    let data: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
+                    return parser(data);
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    last_err = format!("HTTP {}", status);
+                    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        // Retry on server errors and rate limits
+                    } else {
+                        return Err(format!("JioSaavn API error: {}", status));
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("Network error: {}", e);
+                }
+            }
+
+            if attempt < max_retries {
+                // Exponential backoff: 200ms, 400ms, 800ms...
+                let delay = 200 * (1u64 << attempt);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
         }
+        Err(format!("JioSaavn request failed after {} retries: {}", max_retries, last_err))
     }
 
     if target_id.is_empty() {
@@ -2234,14 +2436,13 @@ async fn resolve_jiosaavn_stream(
             urlencoding::encode(&query)
         );
 
-        let resp = client
-            .get(&search_url)
-            .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-            .send()
-            .await
-            .map_err(|e| format!("JioSaavn search query failed: {}", e))?;
+        let data: serde_json::Value = fetch_with_retry(
+            client,
+            &search_url,
+            |data| Ok(data),
+            2,
+        ).await?;
 
-        let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         if let Some(songs) = data["songs"]["data"].as_array() {
             let lower_title = title.to_lowercase();
             let lower_artist = artist.to_lowercase();
@@ -2270,14 +2471,12 @@ async fn resolve_jiosaavn_stream(
         target_id
     );
 
-    let resp = client
-        .get(&detail_url)
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .send()
-        .await
-        .map_err(|e| format!("JioSaavn song details request failed: {}", e))?;
-
-    let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let data: serde_json::Value = fetch_with_retry(
+        client,
+        &detail_url,
+        |data| Ok(data),
+        2,
+    ).await?;
     let song_obj = data.get(&target_id)
         .or_else(|| data.get("songs").and_then(|s| s.as_array()).and_then(|arr| arr.first()))
         .or_else(|| data.as_object().and_then(|m| m.values().next()))
@@ -2357,6 +2556,8 @@ fn cleanup_target_files(target_path: &Path) {
     let _ = fs::remove_file(part_path);
     let ytdl_path = PathBuf::from(format!("{}.ytdl", target_path.display()));
     let _ = fs::remove_file(ytdl_path);
+    let download_part_path = PathBuf::from(format!("{}.download.part", target_path.display()));
+    let _ = fs::remove_file(download_part_path);
 
     if let (Some(parent), Some(file_stem)) = (target_path.parent(), target_path.file_stem()) {
         let stem_str = file_stem.to_string_lossy();
@@ -2370,7 +2571,8 @@ fn cleanup_target_files(target_path: &Path) {
                         || name.ends_with(".temp")
                         || name.ends_with(".mp4")
                         || name.ends_with(".webm")
-                        || name.ends_with(".m4a"))
+                        || name.ends_with(".m4a")
+                        || name.ends_with(".download.part"))
                 {
                     let _ = fs::remove_file(p);
                 }
@@ -2386,63 +2588,119 @@ async fn download_jiosaavn_direct(
     target_path: &Path,
     download_id: &str,
     cancelled: Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(PathBuf, u64), String> {
     use futures_util::StreamExt;
     use std::io::Write;
 
-    let response = client
-        .get(cdn_url)
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to connect to JioSaavn CDN: {}", e))?;
+    // Retry loop with exponential backoff for network resilience
+    let mut last_err = String::new();
+    for attempt in 0..=2 {
+        let response = client
+            .get(cdn_url)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send()
+            .await;
 
-    if !response.status().is_success() {
-        return Err(format!("JioSaavn CDN returned HTTP {}", response.status()));
-    }
+        let response = match response {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = format!("JioSaavn CDN returned HTTP {}", r.status());
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt))).await;
+                    continue;
+                }
+                eprintln!("[DOWNLOAD ERROR] JioSaavn: {}", last_err);
+                return Err(last_err);
+            }
+            Err(e) => {
+                last_err = format!("Failed to connect to JioSaavn CDN: {}", e);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt))).await;
+                    continue;
+                }
+                eprintln!("[DOWNLOAD ERROR] JioSaavn: {}", last_err);
+                return Err(last_err);
+            }
+        };
 
-    let total_size = response.content_length().unwrap_or(0);
-    let mut file = fs::File::create(target_path).map_err(|e| format!("Failed to create file: {}", e))?;
-    let mut downloaded: u64 = 0;
-    let mut stream = response.bytes_stream();
-    let mut last_progress = 0.0;
+        let total_size = response.content_length().unwrap_or(0);
+        let _ = app_handle.emit("download-log", DownloadLog {
+            id: download_id.to_string(),
+            message: format!("Downloading 320kbps audio{}...", if total_size > 0 {
+                format!(" ({:.1} MB)", total_size as f64 / 1_048_576.0)
+            } else {
+                "".to_string()
+            }),
+        });
 
-    let mb_str = if total_size > 0 {
-        format!(" ({:.1} MB)", total_size as f64 / 1_048_576.0)
-    } else {
-        "".to_string()
-    };
+        // Create staging file first
+        let temp_path = target_path.with_extension("m4a.part");
+        let mut file = fs::File::create(&temp_path)
+            .map_err(|e| format!("Failed to create staging file: {}", e))?;
+        let mut downloaded: u64 = 0;
+        let mut stream = response.bytes_stream();
 
-    let _ = app_handle.emit("download-log", DownloadLog {
-        id: download_id.to_string(),
-        message: format!("Downloading 320kbps audio{}...", mb_str),
-    });
+        // Throttled progress emitter
+        let emitter = ThrottledEmitter::new(app_handle.clone(), download_id.to_string());
 
-    while let Some(chunk_res) = stream.next().await {
-        if cancelled.load(Ordering::Relaxed) {
-            drop(file);
-            cleanup_target_files(target_path);
-            return Err("Download cancelled".to_string());
-        }
-        let chunk = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
-        file.write_all(&chunk).map_err(|e| format!("Disk write error: {}", e))?;
-        downloaded += chunk.len() as u64;
+        let mut stream_failed = false;
+        while let Some(chunk_res) = stream.next().await {
+            if cancelled.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&temp_path);
+                return Err("Download cancelled".to_string());
+            }
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = format!("Stream read error: {}", e);
+                    stream_failed = true;
+                    break;
+                }
+            };
+            if let Err(e) = file.write_all(&chunk) {
+                last_err = format!("Disk write error: {}", e);
+                stream_failed = true;
+                break;
+            }
+            downloaded += chunk.len() as u64;
 
-        if total_size > 0 {
-            let stream_ratio = downloaded as f64 / total_size as f64;
-            let progress = 10.0 + (stream_ratio * 75.0);
-            if progress - last_progress >= 1.0 {
-                let _ = app_handle.emit("download-progress", DownloadProgress {
-                    id: download_id.to_string(),
-                    progress: progress.min(85.0),
-                });
-                last_progress = progress;
+            if total_size > 0 {
+                let stream_ratio = downloaded as f64 / total_size as f64;
+                let progress = 10.0 + (stream_ratio * 55.0);
+                emitter.emit(progress.min(65.0));
             }
         }
+
+        if stream_failed {
+            let _ = fs::remove_file(&temp_path);
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt))).await;
+                continue;
+            }
+            eprintln!("[DOWNLOAD ERROR] JioSaavn stream: {}", last_err);
+            return Err(last_err);
+        }
+
+        file.flush().map_err(|e| format!("Disk flush error: {}", e))?;
+        drop(file);
+
+        // Verify downloaded size matches Content-Length or contains valid audio
+        let actual_size = temp_path.metadata().map(|m| m.len()).unwrap_or(0);
+        if total_size > 0 && actual_size != total_size {
+            let _ = fs::remove_file(&temp_path);
+            last_err = format!("Incomplete download: expected {} bytes, got {}", total_size, actual_size);
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt))).await;
+                continue;
+            }
+            eprintln!("[DOWNLOAD ERROR] JioSaavn size mismatch: {}", last_err);
+            return Err(last_err);
+        }
+
+        return Ok((temp_path, actual_size));
     }
 
-    file.flush().map_err(|e| format!("Disk flush error: {}", e))?;
-    Ok(())
+    Err(last_err)
 }
 
 async fn tag_downloaded_file(
@@ -2455,7 +2713,7 @@ async fn tag_downloaded_file(
     provider: Option<&str>,
     genre: Option<&str>,
     year: Option<i32>,
-) {
+) -> Result<(), String> {
     let clean_artist = clean_artist_name(artist);
     let clean_album = clean_artist_name(album);
 
@@ -2560,8 +2818,19 @@ async fn tag_downloaded_file(
             }
         }
 
-        let _ = tagged_file.save_to_path(target_path);
+        // CRITICAL FIX: Use tokio::task::spawn_blocking for blocking lofty operations
+        let target_path_clone = target_path.to_path_buf();
+        let save_result = tokio::task::spawn_blocking(move || {
+            tagged_file.save_to_path(&target_path_clone).map_err(|e| format!("Lofty save error: {}", e))
+        }).await;
+
+        match save_result {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("Tagging task join error: {}", e)),
+        }
     }
+    Ok(())
 }
 
 fn sanitize_filename_component(s: &str) -> String {
@@ -2932,6 +3201,17 @@ async fn download_track(
         download_id: download_id.clone(),
     };
 
+    // Limit concurrent downloads to prevent resource exhaustion
+    let semaphore_arc: Option<Arc<tokio::sync::Semaphore>> = app_handle.try_state::<AppState>()
+        .map(|state| state.download_semaphore.clone());
+
+    // Acquire owned permit that holds the Arc internally, avoiding reference lifetime issues
+    let _permit = if let Some(sem) = semaphore_arc {
+        sem.acquire_owned().await.ok()
+    } else {
+        None
+    };
+
     // --- High-Speed JioSaavn Direct Download (320kbps CDN) ---
     let is_jiosaavn = provider.as_deref() == Some("jiosaavn")
         || url.as_deref().unwrap_or_default().contains("jiosaavn.com")
@@ -2951,10 +3231,7 @@ async fn download_track(
             message: "Resolving 320kbps stream from JioSaavn CDN...".to_string(),
         });
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
+        let client = get_shared_http_client(&app_handle);
 
         match resolve_jiosaavn_stream(&client, track_id.as_deref(), &title, &artist, url.as_deref()).await {
             Ok(jio) => {
@@ -3006,12 +3283,69 @@ async fn download_track(
                     return Ok(target_path.to_string_lossy().to_string());
                 }
 
-                // Stream audio bytes directly from CDN (maps 10% -> 85%)
-                download_jiosaavn_direct(&app_handle, &client, &jio.cdn_url, &target_path, &download_id, download_handle.cancelled.clone()).await?;
+                // Stream audio bytes directly from CDN (maps 10% -> 65%)
+                let (temp_path, _temp_size) = tokio::time::timeout(
+                    std::time::Duration::from_secs(600),
+                    download_jiosaavn_direct(&app_handle, &client, &jio.cdn_url, &target_path, &download_id, download_handle.cancelled.clone())
+                ).await
+                    .map_err(|_| "JioSaavn download timed out after 10 minutes".to_string())??;
 
                 if download_handle.cancelled.load(Ordering::Relaxed) {
+                    let _ = fs::remove_file(&temp_path);
                     cleanup_target_files(&target_path);
                     return Err("Download cancelled".to_string());
+                }
+
+                let _ = app_handle.emit("download-progress", DownloadProgress {
+                    id: download_id.clone(),
+                    progress: 70.0,
+                });
+                let _ = app_handle.emit("download-log", DownloadLog {
+                    id: download_id.clone(),
+                    message: "Normalizing container format...".to_string(),
+                });
+
+                // Get FFmpeg path for container remux
+                let ffmpeg_path = get_ffmpeg_path(&app_handle).await;
+
+                // CRITICAL FIX: Convert raw AAC/MP3 to proper MP4/M4A container with metadata atoms
+                // JioSaavn streams are frequently raw ADTS AAC or fragmented MP4 without ilst/udta atoms
+                // which makes them uneditable in Windows Explorer, iTunes, and many taggers
+                let containerize_future = containerize_stream(&temp_path, &target_path, &ffmpeg_path);
+                let remux_result = tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    containerize_future
+                ).await;
+
+                let normalized_path = if remux_result.is_err() || remux_result.unwrap().is_err() {
+                    // If remux fails or times out, move temp file directly (it's still playable)
+                    log::warn!("Container remux failed or timed out, using raw stream. Tags may not be editable.");
+                    let _ = fs::rename(&temp_path, &target_path);
+                    target_path.clone()
+                } else {
+                    // Remux succeeded, use the normalized MP4 file
+                    let _ = fs::remove_file(&temp_path);
+                    target_path.clone()
+                };
+
+                if download_handle.cancelled.load(Ordering::Relaxed) {
+                    let _ = fs::remove_file(&normalized_path);
+                    cleanup_target_files(&target_path);
+                    return Err("Download cancelled".to_string());
+                }
+
+                let _ = app_handle.emit("download-progress", DownloadProgress {
+                    id: download_id.clone(),
+                    progress: 75.0,
+                });
+                let _ = app_handle.emit("download-log", DownloadLog {
+                    id: download_id.clone(),
+                    message: "Verifying container integrity with lofty...".to_string(),
+                });
+
+                // CRITICAL FIX: Validate metadata writability before committing to library
+                if !validate_and_test_tag_writability(&normalized_path).await {
+                    log::warn!("Tag validation failed for {}. File may have locked metadata.", normalized_path.display());
                 }
 
                 let _ = app_handle.emit("download-progress", DownloadProgress {
@@ -3026,9 +3360,9 @@ async fn download_track(
                 let final_genre = if genre.is_some() { genre.clone() } else { jio.genre };
                 let final_year = if year.is_some() { year } else { jio.year };
 
-                // Embed metadata, cover art, and lyrics
-                tag_downloaded_file(
-                    &target_path,
+                // Embed metadata, cover art, and lyrics (with timeout to prevent hangs)
+                let tag_future = tag_downloaded_file(
+                    &normalized_path,
                     &final_title,
                     &final_artist,
                     &final_album,
@@ -3037,9 +3371,26 @@ async fn download_track(
                     provider.as_deref(),
                     final_genre.as_deref(),
                     final_year,
-                ).await;
+                );
+                let tag_result = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    tag_future
+                ).await
+                    .map_err(|_| "Tagging timed out after 30 seconds".to_string())
+                    .and_then(|r| r);
+
+                // CRITICAL FIX: If tagging failed, keep the file but surface explicit error
+                if let Err(e) = tag_result {
+                    log::error!("Failed to tag {} after remux: {}", normalized_path.display(), e);
+                    // Don't return error - keep the file, just note the issue
+                    let _ = app_handle.emit("download-log", DownloadLog {
+                        id: download_id.clone(),
+                        message: format!("Warning: Post-remux tagging failed: {}", e),
+                    });
+                }
 
                 if download_handle.cancelled.load(Ordering::Relaxed) {
+                    let _ = fs::remove_file(&normalized_path);
                     cleanup_target_files(&target_path);
                     return Err("Download cancelled".to_string());
                 }
@@ -3053,7 +3404,7 @@ async fn download_track(
                     message: "Download complete (320kbps JioSaavn CDN)".to_string(),
                 });
 
-                return Ok(target_path.to_string_lossy().to_string());
+                return Ok(normalized_path.to_string_lossy().to_string());
             }
             Err(e) => {
                 if download_handle.cancelled.load(Ordering::Relaxed) {
@@ -3146,6 +3497,9 @@ async fn download_track(
         return Err("Download cancelled".to_string());
     }
 
+    // CRITICAL FIX: Staging path for yt-dlp to avoid partial files in music dir
+    let temp_target = target_path.with_extension("download.part");
+
     let mut args = vec![
         ipv.to_string(),
         "--no-cache-dir".to_string(),
@@ -3183,7 +3537,7 @@ async fn download_track(
     }
 
     args.push("--output".to_string());
-    args.push(target_path.to_str().ok_or("Invalid target path")?.to_string());
+    args.push(temp_target.to_str().ok_or("Invalid temp target path")?.to_string());
 
     if ffmpeg_path.exists() {
         args.push("--ffmpeg-location".to_string());
@@ -3221,6 +3575,7 @@ async fn download_track(
 
     if download_handle.cancelled.load(Ordering::Relaxed) {
         kill_process(child_pid);
+        let _ = fs::remove_file(&temp_target);
         cleanup_target_files(&target_path);
         return Err("Download cancelled".to_string());
     }
@@ -3248,9 +3603,13 @@ async fn download_track(
 
     let mut current_progress = 12.0;
     let reader = BufReader::new(stdout);
+    // Throttled progress emitter to prevent IPC flooding
+    let emitter = ThrottledEmitter::new(app_handle.clone(), download_id.clone());
+
     for line in reader.lines().flatten() {
         if download_handle.cancelled.load(Ordering::Relaxed) {
             kill_process(child_pid);
+            let _ = fs::remove_file(&temp_target);
             cleanup_target_files(&target_path);
             let _ = err_thread.join();
             return Err("Download cancelled".to_string());
@@ -3263,10 +3622,7 @@ async fn download_track(
 
         if (line.contains("[youtube]") || line.contains("[info]")) && current_progress < 20.0 {
             current_progress = 20.0;
-            let _ = app_handle.emit("download-progress", DownloadProgress {
-                id: download_id.clone(),
-                progress: current_progress,
-            });
+            emitter.emit(current_progress);
         } else if line.contains("[download]") && line.contains('%') {
             // Parse percentage like "  10.5%"
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -3277,32 +3633,38 @@ async fn download_track(
                         let mapped = 20.0 + (val.clamp(0.0, 100.0) / 100.0) * 60.0;
                         if mapped > current_progress {
                             current_progress = mapped;
-                            let _ = app_handle.emit("download-progress", DownloadProgress {
-                                id: download_id.clone(),
-                                progress: current_progress,
-                            });
+                            emitter.emit(current_progress);
                         }
                     }
                 }
             }
         } else if (line.contains("[ExtractAudio]") || line.contains("[ffmpeg]")) && current_progress < 84.0 {
             current_progress = 84.0;
-            let _ = app_handle.emit("download-progress", DownloadProgress {
-                id: download_id.clone(),
-                progress: current_progress,
-            });
+            emitter.emit(current_progress);
         }
     }
 
-    let status = child.wait().map_err(|e| format!("Failed to wait for download process: {}", e))?;
-    let stderr_output = err_thread.join().unwrap_or_default();
+    // Add timeout to prevent stuck downloads (10 minute max)
+    let wait_future = async {
+        let status = child.wait().map_err(|e| format!("Failed to wait for download process: {}", e))?;
+        let stderr_output = err_thread.join().unwrap_or_default();
+        Ok::<(std::process::ExitStatus, String), String>((status, stderr_output))
+    };
+
+    let (status, stderr_output) = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        wait_future
+    ).await
+        .map_err(|_| "Download timed out after 10 minutes".to_string())??;
 
     if download_handle.cancelled.load(Ordering::Relaxed) {
+        let _ = fs::remove_file(&temp_target);
         cleanup_target_files(&target_path);
         return Err("Download cancelled".to_string());
     }
 
     if !status.success() {
+        let _ = fs::remove_file(&temp_target);
         if download_handle.cancelled.load(Ordering::Relaxed) {
             cleanup_target_files(&target_path);
             return Err("Download cancelled".to_string());
@@ -3321,12 +3683,23 @@ async fn download_track(
         } else {
             "Download process exited with error".to_string()
         };
+        eprintln!("[DOWNLOAD ERROR] yt-dlp failed: {}", err_detail);
         return Err(format!("Download failed: {}", err_detail));
     }
 
     if download_handle.cancelled.load(Ordering::Relaxed) {
+        let _ = fs::remove_file(&temp_target);
         cleanup_target_files(&target_path);
         return Err("Download cancelled".to_string());
+    }
+
+    // Atomic move from temp to final
+    if let Err(e) = fs::rename(&temp_target, &target_path) {
+        log::error!("Failed to rename temp file: {}", e);
+        if let Err(copy_err) = fs::copy(&temp_target, &target_path) {
+            return Err(format!("Final file move failed: {}", copy_err));
+        }
+        let _ = fs::remove_file(&temp_target);
     }
 
     // --- Automatic Metadata Tagging ---
@@ -3339,7 +3712,8 @@ async fn download_track(
         message: "Applying metadata, cover art and lyrics...".to_string(),
     });
 
-    tag_downloaded_file(
+    // Add timeout to prevent tagging hangs
+    let tag_future = tag_downloaded_file(
         &target_path,
         &title,
         &artist,
@@ -3349,7 +3723,21 @@ async fn download_track(
         provider.as_deref(),
         genre.as_deref(),
         year,
-    ).await;
+    );
+    let tag_result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tag_future
+    ).await
+        .map_err(|_| "Tagging timed out after 30 seconds".to_string())
+        .and_then(|r| r);
+
+    if let Err(e) = tag_result {
+        log::error!("Metadata tagging failed for {}: {}", target_path.display(), e);
+        let _ = app_handle.emit("download-log", DownloadLog {
+            id: download_id.clone(),
+            message: format!("Warning: Tagging failed: {}", e),
+        });
+    }
 
     if download_handle.cancelled.load(Ordering::Relaxed) {
         cleanup_target_files(&target_path);
@@ -5283,6 +5671,8 @@ fn main() {
             active_downloads: Mutex::new(std::collections::HashMap::new()),
             is_updating_dependencies: AtomicBool::new(false),
             dependency_update_status: Mutex::new(String::new()),
+            http_client: Mutex::new(None),
+            download_semaphore: Arc::new(tokio::sync::Semaphore::new(2)), // Max 2 concurrent downloads
         })
         .manage(HarbourState {
             token: Mutex::new(None),
@@ -5294,6 +5684,28 @@ fn main() {
             let _ = fs::create_dir_all(&covers_dir);
             if let Ok(mut lock) = COVERS_CACHE_DIR.lock() {
                 *lock = Some(covers_dir);
+            }
+
+            // ── Startup Cleanup: Remove stale .part/.ytdl/.temp files from previous crashed downloads
+            if let Some(music_dir) = app.path().audio_dir().ok() {
+                let music_dir = music_dir.join("Mewsic").join("Music");
+                if music_dir.exists() {
+                    let _ = fs::read_dir(&music_dir)
+                        .map(|entries| {
+                            for entry in entries.flatten() {
+                                let path = entry.path();
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                if name.ends_with(".part")
+                                    || name.ends_with(".ytdl")
+                                    || name.ends_with(".temp")
+                                    || name.ends_with(".download.part")
+                                    || name.ends_with(".m4a.part")
+                                {
+                                    let _ = fs::remove_file(&path);
+                                }
+                            }
+                        });
+                }
             }
 
 
