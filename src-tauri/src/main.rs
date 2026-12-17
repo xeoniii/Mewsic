@@ -3524,9 +3524,10 @@ async fn download_track(
         args.push("--remux-video".to_string());
         args.push("mp4".to_string());
     } else {
-        // High quality YouTube audio extraction (bestaudio Opus 160k / AAC 128k converted to 320k CBR MP3)
+        // High quality YouTube audio extraction with robust format selector
+        // Compatible with older yt-dlp versions: tries m4a/webm/opus explicitly, falls back to ba/b
         args.push("--format".to_string());
-        args.push("bestaudio/best".to_string());
+        args.push("bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=opus]/bestaudio/best".to_string());
         args.push("--extract-audio".to_string());
         args.push("--audio-format".to_string());
         args.push("mp3".to_string());
@@ -3813,7 +3814,7 @@ async fn get_stream_url(app_handle: tauri::AppHandle, url: String) -> Result<Str
     
     cmd.args([
         "-g",
-        "-f", "bestaudio/best",
+        "-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=opus]/bestaudio/best[acodec!=none]/best",
         "--no-check-certificates",
         "--geo-bypass",
         "--extractor-args", "youtube:player-client=ios,android,web",
@@ -3881,7 +3882,7 @@ async fn resolve_stream_metadata(app_handle: tauri::AppHandle, url: String) -> R
     cmd.args([
         "--dump-json",
         "--no-playlist",
-        "-f", "bestaudio/best",
+        "-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=opus]/bestaudio/best[acodec!=none]/best",
         "--no-check-certificates",
         "--geo-bypass",
         "--extractor-args", "youtube:player-client=ios,android,web",
