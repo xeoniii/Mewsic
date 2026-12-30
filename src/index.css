@@ -31,6 +31,23 @@
   transition: none !important;
 }
 
+/* Linux/WebKitGTK: avoid backdrop-filter blur layers and translucent surfaces
+   that can trigger stale/partial repaint bugs on Wayland. */
+:root[data-platform="linux"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-platform="linux"] .glass {
+  background: var(--surface-raised) !important;
+  box-shadow: 0 1px 0 var(--border-subtle) !important;
+}
+
+:root[data-platform="linux"] .glass-heavy {
+  background: var(--surface-base) !important;
+  box-shadow: none !important;
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

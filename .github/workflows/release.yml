@@ -123,12 +123,15 @@ jobs:
           fi
 
       # 2. Download binaries and build Full version
-      - name: Download bundled yt-dlp and ffmpeg binaries
+      - name: Download bundled yt-dlp, ffmpeg and Deno binaries
         shell: bash
         run: |
           mkdir -p src-tauri/bin
           curl -L -o src-tauri/bin/yt-dlp.exe https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
           curl -L -o src-tauri/bin/ffmpeg.exe https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64
+          curl -L -o deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+          powershell -NoProfile -Command "Expand-Archive -Path deno.zip -DestinationPath src-tauri/bin -Force"
+          rm -f deno.zip
 
       - name: Build Full app (Windows NSIS & MSI with bundled binaries)
         env:
@@ -255,11 +258,14 @@ jobs:
           fi
 
       # 2. Download binaries and build Full version
-      - name: Download bundled yt-dlp and ffmpeg binaries
+      - name: Download bundled yt-dlp, ffmpeg and Deno binaries
         run: |
           mkdir -p src-tauri/bin
           curl -L -o src-tauri/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
           curl -L -o src-tauri/bin/ffmpeg https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-darwin-arm64
+          curl -L -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip
+          unzip -o /tmp/deno.zip -d src-tauri/bin
+          rm -f /tmp/deno.zip
           chmod +x src-tauri/bin/*
 
       - name: Build Full app (macOS ARM64 with bundled binaries)
@@ -381,11 +387,14 @@ jobs:
           fi
 
       # 2. Download binaries and build Full version
-      - name: Download bundled yt-dlp and ffmpeg binaries
+      - name: Download bundled yt-dlp, ffmpeg and Deno binaries
         run: |
           mkdir -p src-tauri/bin
           curl -L -o src-tauri/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
           curl -L -o src-tauri/bin/ffmpeg https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-darwin-x64
+          curl -L -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip
+          unzip -o /tmp/deno.zip -d src-tauri/bin
+          rm -f /tmp/deno.zip
           chmod +x src-tauri/bin/*
 
       - name: Build Full app (macOS x86_64 with bundled binaries)
@@ -515,11 +524,14 @@ jobs:
           fi
 
       # 2. Download binaries and build Full version
-      - name: Download bundled yt-dlp and ffmpeg binaries
+      - name: Download bundled yt-dlp, ffmpeg and Deno binaries
         run: |
           mkdir -p src-tauri/bin
           curl -L -o src-tauri/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
           curl -L -o src-tauri/bin/ffmpeg https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-x64
+          curl -L -o /tmp/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip
+          unzip -o /tmp/deno.zip -d src-tauri/bin
+          rm -f /tmp/deno.zip
           chmod +x src-tauri/bin/*
 
       - name: Build Full app (Linux DEB, RPM with bundled binaries)

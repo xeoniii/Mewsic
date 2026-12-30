@@ -1642,6 +1642,68 @@ async fn get_ffmpeg_path(app_handle: &tauri::AppHandle) -> PathBuf {
     bin_file
 }
 
+async fn get_deno_path(app_handle: &tauri::AppHandle) -> PathBuf {
+    let bin_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+
+    // 1. Prioritize user updated / centralized bin directory: %APPDATA%\Mewsic\bin
+    let bin_dir = get_mewsic_bin_dir();
+    let bin_file = bin_dir.join(bin_name);
+    if bin_file.exists() {
+        return bin_file;
+    }
+
+    // 2. Check alongside current executable
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(exe_dir) = current_exe.parent() {
+            let next_to_exe = exe_dir.join("bin").join(bin_name);
+            if next_to_exe.exists() {
+                return next_to_exe;
+            }
+            let direct_exe = exe_dir.join(bin_name);
+            if direct_exe.exists() {
+                return direct_exe;
+            }
+            let res_bin = exe_dir.join("resources").join("bin").join(bin_name);
+            if res_bin.exists() {
+                return res_bin;
+            }
+        }
+    }
+
+    // 3. Check bundled resource directory
+    if let Ok(resource_dir) = app_handle.path().resource_dir() {
+        let bundled = resource_dir.join("bin").join(bin_name);
+        if bundled.exists() {
+            return bundled;
+        }
+        let bundled_direct = resource_dir.join(bin_name);
+        if bundled_direct.exists() {
+            return bundled_direct;
+        }
+    }
+
+    // 4. Loose fallback in Mewsic root if not yet migrated
+    let loose = get_mewsic_data_dir().join(bin_name);
+    if loose.exists() {
+        return loose;
+    }
+
+    bin_file
+}
+
+/// Pass the bundled Deno binary to yt-dlp as its JavaScript runtime.
+/// When not present, yt-dlp falls back to auto-detecting Deno on PATH.
+fn yt_dlp_js_runtime_args(deno_path: &Path) -> Vec<String> {
+    if deno_path.exists() {
+        vec![
+            "--js-runtimes".to_string(),
+            format!("deno:{}", deno_path.to_string_lossy()),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 async fn download_file_with_progress(
     app_handle: &tauri::AppHandle,
     url: &str,
@@ -1691,8 +1753,10 @@ async fn download_file_with_progress(
 struct HarbourDependencyStatus {
     yt_dlp_version: String,
     ffmpeg_version: String,
+    deno_version: String,
     yt_dlp_updated: bool,
     ffmpeg_updated: bool,
+    deno_updated: bool,
     is_updating: bool,
     current_status: String,
     message: String,
@@ -1783,16 +1847,81 @@ async fn download_and_install_ffmpeg(app_handle: &tauri::AppHandle) -> Result<Pa
     Ok(target_ff)
 }
 
+async fn download_and_install_deno(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let bin_dir = get_mewsic_bin_dir();
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Failed to create directory: {}", e))?;
+
+    let bin_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+    let target_deno = bin_dir.join(bin_name);
+    let url = if cfg!(target_os = "windows") {
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip"
+        } else {
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip"
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-unknown-linux-gnu.zip"
+    } else {
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+    };
+
+    let tmp_zip = bin_dir.join("deno.zip.tmp");
+    let tmp_deno = bin_dir.join(format!("{}.tmp", bin_name));
+    download_file_with_progress(app_handle, url, &tmp_zip, "harbour-download-progress-deno").await?;
+
+    let file = fs::File::open(&tmp_zip).map_err(|e| format!("Failed to open Deno archive: {}", e))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Failed to read Deno archive: {}", e))?;
+    let mut extracted = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("Failed to read Deno archive entry: {}", e))?;
+        let entry_name = entry.name().replace('\\', "/");
+        let file_name = entry_name.rsplit('/').next().unwrap_or("");
+        if file_name == bin_name {
+            let mut out = fs::File::create(&tmp_deno).map_err(|e| format!("Failed to create Deno binary: {}", e))?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("Failed to extract Deno binary: {}", e))?;
+            extracted = true;
+            break;
+        }
+    }
+    let _ = fs::remove_file(&tmp_zip);
+    if !extracted {
+        let _ = fs::remove_file(&tmp_deno);
+        return Err(format!("Could not find {} in Deno archive", bin_name));
+    }
+
+    if target_deno.exists() {
+        let _ = fs::remove_file(&target_deno);
+    }
+    fs::rename(&tmp_deno, &target_deno).map_err(|e| format!("Failed to replace Deno binary: {}", e))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&target_deno).map_err(|e| e.to_string())?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&target_deno, perms).map_err(|e| e.to_string())?;
+    }
+
+    Ok(target_deno)
+}
+
 #[tauri::command]
 async fn get_dependencies_status(app_handle: tauri::AppHandle) -> Result<HarbourDependencyStatus, String> {
     let yt_dlp_path = get_yt_dlp_path(&app_handle).await;
     let ffmpeg_path = get_ffmpeg_path(&app_handle).await;
+    let deno_path = get_deno_path(&app_handle).await;
 
     let yt_dlp_version = get_binary_version(&yt_dlp_path, &["--version"])
         .unwrap_or_else(|| "Not installed".to_string());
 
     let ffmpeg_version = get_binary_version(&ffmpeg_path, &["-version"])
         .map(|v| v.split_whitespace().take(3).collect::<Vec<&str>>().join(" "))
+        .unwrap_or_else(|| "Not installed".to_string());
+
+    let deno_version = get_binary_version(&deno_path, &["--version"])
+        .map(|v| v.split_whitespace().take(2).collect::<Vec<&str>>().join(" "))
         .unwrap_or_else(|| "Not installed".to_string());
 
     let (is_updating, current_status) = if let Some(state) = app_handle.try_state::<AppState>() {
@@ -1806,8 +1935,10 @@ async fn get_dependencies_status(app_handle: tauri::AppHandle) -> Result<Harbour
     Ok(HarbourDependencyStatus {
         yt_dlp_version,
         ffmpeg_version,
+        deno_version,
         yt_dlp_updated: false,
         ffmpeg_updated: false,
+        deno_updated: false,
         is_updating,
         current_status,
         message: "Dependencies checked".to_string(),
@@ -1894,18 +2025,33 @@ async fn update_harbour_dependencies(app_handle: tauri::AppHandle) -> Result<Har
 
     let ff_updated = initial_ff_version.as_deref() != Some(&final_ff_version);
 
+    set_status("Checking & downloading Deno JS runtime...");
+    let deno_path = get_deno_path(&app_handle).await;
+    let initial_deno_version = get_binary_version(&deno_path, &["--version"])
+        .map(|v| v.split_whitespace().take(2).collect::<Vec<&str>>().join(" "));
+
+    download_and_install_deno(&app_handle).await?;
+    let final_deno_path = get_deno_path(&app_handle).await;
+    let final_deno_version = get_binary_version(&final_deno_path, &["--version"])
+        .map(|v| v.split_whitespace().take(2).collect::<Vec<&str>>().join(" "))
+        .unwrap_or_else(|| "Latest".to_string());
+
+    let deno_updated = initial_deno_version.as_deref() != Some(&final_deno_version);
+
     set_status("Dependencies up to date!");
 
     let message = format!(
-        "Engine updated successfully. yt-dlp: {}, FFmpeg: {}",
-        final_yt_version, final_ff_version
+        "Engine updated successfully. yt-dlp: {}, FFmpeg: {}, Deno: {}",
+        final_yt_version, final_ff_version, final_deno_version
     );
 
     Ok(HarbourDependencyStatus {
         yt_dlp_version: final_yt_version,
         ffmpeg_version: final_ff_version,
+        deno_version: final_deno_version,
         yt_dlp_updated: yt_updated,
         ffmpeg_updated: ff_updated,
+        deno_updated,
         is_updating: false,
         current_status: String::new(),
         message,
@@ -1914,22 +2060,55 @@ async fn update_harbour_dependencies(app_handle: tauri::AppHandle) -> Result<Har
 
 #[tauri::command]
 async fn ensure_dependencies(app_handle: tauri::AppHandle) -> Result<String, String> {
+    let state = app_handle.try_state::<AppState>().ok_or("App state not available")?;
+    if state.is_updating_dependencies.swap(true, Ordering::SeqCst) {
+        return Err("A dependency update is already in progress in the background".to_string());
+    }
+
+    struct EnsureGuard<'a>(&'a AppState);
+    impl<'a> Drop for EnsureGuard<'a> {
+        fn drop(&mut self) {
+            self.0.is_updating_dependencies.store(false, Ordering::SeqCst);
+            if let Ok(mut status) = self.0.dependency_update_status.lock() {
+                *status = String::new();
+            }
+        }
+    }
+    let _guard = EnsureGuard(&*state);
+
+    let set_status = |msg: &str| {
+        if let Ok(mut s) = state.dependency_update_status.lock() {
+            *s = msg.to_string();
+        }
+        let _ = app_handle.emit("harbour-dependencies-status", msg);
+    };
+
     let yt_dlp_path = get_yt_dlp_path(&app_handle).await;
     let ffmpeg_path = get_ffmpeg_path(&app_handle).await;
+    let deno_path = get_deno_path(&app_handle).await;
 
-    // If both dependencies already exist (bundled in installer or cached), ready instantly!
-    if yt_dlp_path.exists() && ffmpeg_path.exists() {
+    // If all dependencies already exist (bundled in installer or cached), ready instantly!
+    if yt_dlp_path.exists() && ffmpeg_path.exists() && deno_path.exists() {
+        set_status("Dependencies ready!");
         return Ok("Dependencies ready".to_string());
     }
 
     if !yt_dlp_path.exists() {
+        set_status("Downloading yt-dlp...");
         download_and_install_ytdlp(&app_handle).await?;
     }
 
     if !ffmpeg_path.exists() {
+        set_status("Downloading FFmpeg...");
         download_and_install_ffmpeg(&app_handle).await?;
     }
 
+    if !deno_path.exists() {
+        set_status("Downloading Deno...");
+        download_and_install_deno(&app_handle).await?;
+    }
+
+    set_status("Dependencies ready!");
     Ok("Dependencies ready".to_string())
 }
 
@@ -2027,6 +2206,7 @@ async fn youtube_search_fallback(app_handle: tauri::AppHandle, query: String) ->
     use std::process::Command;
     let search_query = format!("ytsearch20:{} official audio", query);
     let yt_dlp_path = get_yt_dlp_path(&app_handle).await;
+    let deno_path = get_deno_path(&app_handle).await;
     
     let mut cmd = if yt_dlp_path.exists() {
         Command::new(&yt_dlp_path)
@@ -2034,16 +2214,17 @@ async fn youtube_search_fallback(app_handle: tauri::AppHandle, query: String) ->
         Command::new("yt-dlp")
     };
     
-    cmd.args([
-        "--dump-json",
-        "--flat-playlist",
-        "--no-playlist",
-        "--default-search", "ytsearch",
-        "--no-check-certificates",
-        "--geo-bypass",
-        "--extractor-args", "youtube:player-client=ios,android,web",
-        &search_query
-    ]);
+    let mut args: Vec<String> = vec![
+        "--dump-json".to_string(),
+        "--flat-playlist".to_string(),
+        "--no-playlist".to_string(),
+        "--default-search".to_string(), "ytsearch".to_string(),
+        "--no-check-certificates".to_string(),
+        "--geo-bypass".to_string(),
+    ];
+    args.extend(yt_dlp_js_runtime_args(&deno_path));
+    args.push(search_query);
+    cmd.args(&args);
 
     #[cfg(target_os = "windows")]
     {
@@ -2769,6 +2950,7 @@ async fn resolve_exact_youtube_stream(
         format!("ytsearch12:{} - {} Topic", clean_artist, title),
         format!("ytsearch12:{} {}", clean_artist, title),
     ];
+    let deno_path = get_deno_path(app_handle).await;
 
     let mut best_candidate: Option<YouTubeCandidate> = None;
 
@@ -2788,14 +2970,16 @@ async fn resolve_exact_youtube_stream(
             Command::new("yt-dlp")
         };
 
-        cmd.args(&[
-            "--flat-playlist",
-            "--no-warnings",
-            "--no-check-certificates",
-            "--print",
-            "%(id)s\t%(title)s\t%(uploader)s\t%(duration)s",
-            query,
-        ]);
+        let mut args: Vec<String> = vec![
+            "--flat-playlist".to_string(),
+            "--no-warnings".to_string(),
+            "--no-check-certificates".to_string(),
+            "--print".to_string(),
+            "%(id)s\t%(title)s\t%(uploader)s\t%(duration)s".to_string(),
+        ];
+        args.extend(yt_dlp_js_runtime_args(&deno_path));
+        args.push(query.clone());
+        cmd.args(&args);
 
         #[cfg(target_os = "windows")]
         {
@@ -3112,6 +3296,7 @@ async fn download_track(
 
     let yt_dlp_path = get_yt_dlp_path(&app_handle).await;
     let ffmpeg_path = get_ffmpeg_path(&app_handle).await;
+    let deno_path = get_deno_path(&app_handle).await;
 
     // Determine query: If URL is already a direct YouTube / SoundCloud stream link, use it directly.
     // Otherwise, perform intelligent multi-candidate scoring and duration verification!
@@ -3151,7 +3336,6 @@ async fn download_track(
         "--no-cache-dir".to_string(),
         "--no-check-certificates".to_string(),
         "--geo-bypass".to_string(),
-        "--extractor-args".to_string(), "youtube:player-client=android,web".to_string(),
         "--concurrent-fragments".to_string(), "8".to_string(),
         "--buffer-size".to_string(), "16M".to_string(),
         "--http-chunk-size".to_string(), "10M".to_string(),
@@ -3190,6 +3374,7 @@ async fn download_track(
         args.push(ffmpeg_path.to_str().unwrap().to_string());
     }
 
+    args.extend(yt_dlp_js_runtime_args(&deno_path));
     args.push(stream_url);
 
     let mut cmd = if yt_dlp_path.exists() {
@@ -3416,6 +3601,7 @@ async fn get_stream_url(app_handle: tauri::AppHandle, url: String) -> Result<Str
     }
 
     let yt_dlp_path = get_yt_dlp_path(&app_handle).await;
+    let deno_path = get_deno_path(&app_handle).await;
     
     let mut cmd = if yt_dlp_path.exists() {
         Command::new(&yt_dlp_path)
@@ -3423,14 +3609,15 @@ async fn get_stream_url(app_handle: tauri::AppHandle, url: String) -> Result<Str
         Command::new("yt-dlp")
     };
     
-    cmd.args([
-        "-g",
-        "-f", "bestaudio/best",
-        "--no-check-certificates",
-        "--geo-bypass",
-        "--extractor-args", "youtube:player-client=ios,android,web",
-        &url
-    ]);
+    let mut args: Vec<String> = vec![
+        "-g".to_string(),
+        "-f".to_string(), "bestaudio/best".to_string(),
+        "--no-check-certificates".to_string(),
+        "--geo-bypass".to_string(),
+    ];
+    args.extend(yt_dlp_js_runtime_args(&deno_path));
+    args.push(url);
+    cmd.args(&args);
 
     #[cfg(target_os = "windows")]
     {
@@ -3483,6 +3670,7 @@ async fn resolve_stream_metadata(app_handle: tauri::AppHandle, url: String) -> R
     }
 
     let yt_dlp_path = get_yt_dlp_path(&app_handle).await;
+    let deno_path = get_deno_path(&app_handle).await;
     
     let mut cmd = if yt_dlp_path.exists() {
         Command::new(&yt_dlp_path)
@@ -3490,15 +3678,16 @@ async fn resolve_stream_metadata(app_handle: tauri::AppHandle, url: String) -> R
         Command::new("yt-dlp")
     };
     
-    cmd.args([
-        "--dump-json",
-        "--no-playlist",
-        "-f", "bestaudio/best",
-        "--no-check-certificates",
-        "--geo-bypass",
-        "--extractor-args", "youtube:player-client=ios,android,web",
-        &url
-    ]);
+    let mut args: Vec<String> = vec![
+        "--dump-json".to_string(),
+        "--no-playlist".to_string(),
+        "-f".to_string(), "bestaudio/best".to_string(),
+        "--no-check-certificates".to_string(),
+        "--geo-bypass".to_string(),
+    ];
+    args.extend(yt_dlp_js_runtime_args(&deno_path));
+    args.push(url);
+    cmd.args(&args);
 
     #[cfg(target_os = "windows")]
     {
@@ -4756,6 +4945,7 @@ async fn import_spotify_playlist(
 
     let yt_dlp_path = get_yt_dlp_path(&app_handle).await;
     let ffmpeg_path = get_ffmpeg_path(&app_handle).await;
+    let deno_path = get_deno_path(&app_handle).await;
 
     // Fetch cover art bytes once for all tracks
     let cover_bytes: Option<Vec<u8>> = if !cover_art_url.is_empty() {
@@ -4812,7 +5002,6 @@ async fn import_spotify_playlist(
                 "--no-cache-dir".to_string(),
                 "--no-check-certificates".to_string(),
                 "--geo-bypass".to_string(),
-                "--extractor-args".to_string(), "youtube:player-client=ios,android,web".to_string(),
                 "--no-playlist".to_string(),
                 "--prefer-ffmpeg".to_string(),
                 "--newline".to_string(),
@@ -4827,6 +5016,7 @@ async fn import_spotify_playlist(
                 args.push("--ffmpeg-location".to_string());
                 args.push(ffmpeg_path.to_str().unwrap().to_string());
             }
+            args.extend(yt_dlp_js_runtime_args(&deno_path));
             args.push(query);
 
             let mut cmd = if yt_dlp_path.exists() {
@@ -5247,6 +5437,14 @@ fn main() {
 
         // Prevent Wayland Error 71 (Protocol error) crashes on Wayland compositors (e.g. Bazzite, GNOME)
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+
+        // Use WebKitGTK's non-composited rendering path. With accelerated compositing on
+        // Wayland (notably Fedora/GNOME), the transparent window only repaints damaged
+        // regions, so static UI areas stay blank/stale and only changing elements draw.
+        // Respect an explicit user override if one was provided in the environment.
+        if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+        }
 
         // Disable VA-API hardware video acceleration to prevent gst-plugin-scanner crashes/freezes on Intel graphics
         std::env::set_var("LIBVA_DRIVER_NAME", "disabled");

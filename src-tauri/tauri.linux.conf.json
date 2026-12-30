@@ -1,0 +1,21 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "visible": false,
+        "fullscreen": false,
+        "maximized": true,
+        "resizable": true,
+        "title": "Mewsic",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 850,
+        "minHeight": 750,
+        "decorations": false,
+        "transparent": false,
+        "devtools": true
+      }
+    ]
+  }
+}

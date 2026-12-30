@@ -4,7 +4,8 @@ import { useShallow } from "zustand/react/shallow";
 import { useLibrary } from "./hooks/useLibrary";
 import { useMediaControls } from "./hooks/useMediaControls";
 import { usePlugins } from "./hooks/usePlugins";
-import { getAppPaths, setTrayEnabled, toggleFullscreen, forceQuit } from "./utils/tauriApi";
+import { useHarbourDependencies } from "./hooks/useHarbourDependencies";
+import { getAppPaths, getOSName, setTrayEnabled, toggleFullscreen, forceQuit } from "./utils/tauriApi";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -128,6 +129,9 @@ export default function App() {
   // Load plugins
   usePlugins(true);
 
+  // Check Harbour dependencies at startup and auto-download any missing ones
+  useHarbourDependencies();
+
   // OS media controls (MPRIS / SMTC / Now Playing)
   useMediaControls(); // Sync with OS Media Controls Interface
 
@@ -163,6 +167,10 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.dataset.platform = getOSName() === "Linux" ? "linux" : "other";
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.lowend = String(lowEndMode);
@@ -488,9 +496,13 @@ export default function App() {
     }
   };
 
+  // Linux windows are created non-transparent (see tauri.linux.conf.json) so the
+  // native window cannot show transparent gaps at rounded CSS corners.
+  const supportsRoundedWindow = getOSName() !== "Linux";
+
   return (
     <div
-      className={`flex flex-col ${roundedCorners && !isFullscreen && !isMaximized ? "rounded-xl overflow-hidden" : ""}`}
+      className={`flex flex-col ${roundedCorners && supportsRoundedWindow && !isFullscreen && !isMaximized ? "rounded-xl overflow-hidden" : ""}`}
       style={{
         width: "calc(100vw / var(--zoom-ratio, 1))",
         height: "calc(100vh / var(--zoom-ratio, 1))",

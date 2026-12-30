@@ -25,7 +25,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useSmoothScroll } from "../../hooks/useSmoothScroll";
 import { useDisplayData } from "../../hooks/useDisplayData";
 import { useLibrary } from "../../hooks/useLibrary";
-import { useHarbourDependencies } from "../../hooks/useHarbourDependencies";
+import { useHarbourDependencies, isDependencyInstalled } from "../../hooks/useHarbourDependencies";
 import { formatDuration } from "../../utils/helpers";
 import { deleteTrack, cancelDownload } from "../../utils/tauriApi";
 import {
@@ -225,12 +225,15 @@ export function HarbourView() {
   // Download history (past 7 days) with persistent state
   const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>(loadDownloadHistory);
 
-  // Engine / Dependencies state (yt-dlp & FFmpeg - persists globally across tab switches!)
+  // Engine / Dependencies state (yt-dlp, FFmpeg & Deno - persists globally across tab switches!)
   const {
     isUpdating: isUpdatingEngine,
     statusText: engineStatusText,
     engineInfo,
+    dependenciesReady,
+    dependencyError,
     updateDependencies: handleUpdateDependencies,
+    retryDependencies: handleRetryDependencies,
   } = useHarbourDependencies();
 
   // Persist download history changes to localStorage
@@ -898,7 +901,99 @@ export function HarbourView() {
     [downloadHistory, handleCancelDownload]
   );
 
+  // Harbour requires yt-dlp, FFmpeg and Deno. Block the view until all are installed.
+  if (!dependenciesReady) {
+    const checking = !engineInfo && !dependencyError;
+    const dependencyRows: Array<[string, string]> = engineInfo
+      ? [
+          ["yt-dlp", engineInfo.yt_dlp_version],
+          ["FFmpeg", engineInfo.ffmpeg_version],
+          ["Deno", engineInfo.deno_version],
+        ]
+      : [];
 
+    return (
+      <div
+        ref={containerRef}
+        className="flex flex-col h-full items-center justify-center p-8 select-none"
+      >
+        <div className="max-w-md w-full rounded-2xl bg-surface-raised border border-border-subtle p-8 flex flex-col items-center text-center gap-4 shadow-lg">
+          <div className="w-14 h-14 rounded-2xl bg-accent/10 flex items-center justify-center">
+            {isUpdatingEngine || checking ? (
+              <Loader2 size={28} className="animate-spin text-accent" />
+            ) : (
+              <Download size={28} className="text-accent" />
+            )}
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <h1 className="font-display font-black text-2xl text-text-primary">
+              {dependencyError ? "Dependency download failed" : "Preparing Harbour"}
+            </h1>
+            <p className="text-sm text-text-muted">
+              {dependencyError
+                ? dependencyError
+                : engineStatusText ||
+                  (checking
+                    ? "Checking Harbour dependencies..."
+                    : "Downloading required Harbour dependencies...")}
+            </p>
+          </div>
+
+          {dependencyRows.length > 0 && (
+            <div className="w-full flex flex-col gap-1.5 text-xs text-left">
+              {dependencyRows.map(([name, version]) => {
+                const installed = isDependencyInstalled(version);
+                return (
+                  <div
+                    key={name}
+                    className="flex items-center justify-between px-3 py-2 rounded-xl bg-surface-overlay border border-border-subtle"
+                  >
+                    <span className="font-bold text-text-primary">{name}</span>
+                    <span
+                      className={
+                        installed
+                          ? "text-emerald-400 font-mono"
+                          : "text-text-muted font-mono"
+                      }
+                    >
+                      {installed
+                        ? version
+                        : isUpdatingEngine
+                        ? "Downloading..."
+                        : "Not found"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <p className="text-[11px] text-text-muted/70">
+            Mewsic downloads these automatically. Harbour becomes available once all three are installed.
+          </p>
+
+          {dependencyError && (
+            <button
+              type="button"
+              onClick={() => {
+                void handleRetryDependencies();
+              }}
+              disabled={isUpdatingEngine}
+              className="btn-accent h-10 px-5 text-xs font-bold flex items-center gap-2 disabled:opacity-60"
+            >
+              {isUpdatingEngine ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <RefreshCw size={14} />
+              )}
+              <span className="text-black">Retry Download</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div ref={containerRef} className="flex flex-col h-full overflow-y-auto page select-none">
@@ -1140,8 +1235,8 @@ export function HarbourView() {
                   className="flex items-center gap-2 px-3.5 h-9 rounded-xl bg-surface-raised border border-border-subtle hover:border-accent/40 text-text-secondary hover:text-text-primary text-xs font-bold transition-all shadow-sm cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed group"
                   title={
                     engineInfo
-                      ? `yt-dlp: ${engineInfo.yt_dlp_version} • FFmpeg: ${engineInfo.ffmpeg_version}`
-                      : "Check and update FFmpeg & yt-dlp to latest version"
+                      ? `yt-dlp: ${engineInfo.yt_dlp_version} • FFmpeg: ${engineInfo.ffmpeg_version} • Deno: ${engineInfo.deno_version}`
+                      : "Check and update FFmpeg, yt-dlp & Deno to latest version"
                   }
                 >
                   {isUpdatingEngine ? (
